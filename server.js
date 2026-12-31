@@ -13,7 +13,7 @@ const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
 const DB_FILE = path.join(DATA_DIR, 'nabd_db.json');
 const SECRET_FILE = path.join(DATA_DIR, '.jwt_secret');
-const MAX_BODY_BYTES = 256 * 1024;
+const MAX_BODY_BYTES = 5 * 1024 * 1024;
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 30; // 30 days
 
 const USE_PG = DATABASE_URL.length > 0;
@@ -286,26 +286,19 @@ const repo = {
   },
 
   async searchUsers(myId, q) {
+    if (!q || q.length < 3) return [];
     if (USE_PG) {
-      const pat = `%${q}%`;
-      const r = q
-        ? await pgPool.query(
-            `select * from users where id <> $1 and (username ilike $2 or display_name ilike $2) order by created_at desc limit 40`,
-            [myId, pat]
-          )
-        : await pgPool.query(
-            `select * from users where id <> $1 order by created_at desc limit 40`,
-            [myId]
-          );
+      const prefix = `${q}%`;
+      const r = await pgPool.query(
+        `select * from users where id <> $1 and (username = $2 or username like $3) order by (username = $2) desc, username asc limit 10`,
+        [myId, q, prefix]
+      );
       return r.rows.map(rowToUser);
     }
     return jsonDb.users
-      .filter((u) => {
-        if (u.id === myId) return false;
-        if (!q) return true;
-        return u.username.includes(q) || u.displayName.toLowerCase().includes(q);
-      })
-      .slice(0, 40);
+      .filter((u) => u.id !== myId && (u.username === q || u.username.startsWith(q)))
+      .sort((a, b) => (a.username === q ? -1 : b.username === q ? 1 : a.username.localeCompare(b.username)))
+      .slice(0, 10);
   },
 
   async getConversationWithMembers(convId) {
@@ -947,6 +940,7 @@ h1{margin:0 0 8px;font-size:24px}p{color:#8FA0A8;font-size:14px;line-height:1.6}
         : (handle ? await repo.findUserByHandle(handle) : null);
       if (!target) return sendJson(res, 404, { error: 'المستخدم غير موجود.' });
       const updated = await repo.addMember(conv.id, target.id);
+      convMembersCache.delete(conv.id);
       return sendJson(res, 200, { conversation: { id: updated.id, members: updated.members.length } });
     }
 
@@ -1002,7 +996,18 @@ h1{margin:0 0 8px;font-size:24px}p{color:#8FA0A8;font-size:14px;line-height:1.6}
 });
 
 // ---------- WebSocket Server ----------
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 512 * 1024 });
+const convMembersCache = new Map(); // convId -> { members: string[], expiresAt: number }
+
+async function getCachedMembers(convId) {
+  const now = Date.now();
+  const hit = convMembersCache.get(convId);
+  if (hit && hit.expiresAt > now) return hit.members;
+  const conv = await repo.getConversationWithMembers(convId);
+  if (!conv) return null;
+  convMembersCache.set(convId, { members: conv.members, expiresAt: now + 60000 });
+  return conv.members;
+}
 
 wss.on('connection', async (ws, req) => {
   let token = '';
@@ -1033,22 +1038,74 @@ wss.on('connection', async (ws, req) => {
   ws.on('message', async (raw) => {
     try {
       const data = JSON.parse(raw.toString('utf8'));
-      if (data.type === 'ping') {
+      const t = data.type;
+      if (t === 'ping') {
         ws.send(JSON.stringify({ type: 'pong' }));
-      } else if (data.type === 'typing' && data.conversation_id) {
-        const conv = await repo.getConversationWithMembers(data.conversation_id);
-        if (conv && conv.members.includes(user.id)) {
-          broadcastToConversation(
-            conv,
-            {
-              type: 'typing',
-              conversation_id: conv.id,
-              user_id: user.id,
-              display_name: user.displayName,
-            },
-            user.id
-          );
+        return;
+      }
+      const convId = data.conversation_id;
+      if (!convId) return;
+
+      const members = await getCachedMembers(convId);
+      if (!members || !members.includes(user.id)) return;
+
+      if (t === 'typing') {
+        broadcastToConversation(
+          { members },
+          {
+            type: 'typing',
+            conversation_id: convId,
+            user_id: user.id,
+            display_name: user.displayName,
+          },
+          user.id
+        );
+      } else if (t === 'call_invite') {
+        const others = members.filter((id) => id !== user.id);
+        const anyOnline = others.some((id) => isUserOnline(id));
+        if (!anyOnline) {
+          ws.send(JSON.stringify({
+            type: 'call_unavailable',
+            conversation_id: convId,
+            call_id: data.call_id,
+          }));
+          return;
         }
+        broadcastToConversation(
+          { members },
+          {
+            type: 'call_incoming',
+            conversation_id: convId,
+            call_id: data.call_id,
+            from_user_id: user.id,
+            from_name: user.displayName,
+            from_username: user.username,
+          },
+          user.id
+        );
+      } else if (t === 'call_accept' || t === 'call_reject' || t === 'call_end') {
+        broadcastToConversation(
+          { members },
+          {
+            type: t,
+            conversation_id: convId,
+            call_id: data.call_id,
+            from_user_id: user.id,
+          },
+          user.id
+        );
+      } else if (t === 'call_audio' && typeof data.data === 'string' && data.data.length <= 120000) {
+        broadcastToConversation(
+          { members },
+          {
+            type: 'call_audio',
+            conversation_id: convId,
+            call_id: data.call_id,
+            from_user_id: user.id,
+            data: data.data,
+          },
+          user.id
+        );
       }
     } catch { /* ignore */ }
   });
